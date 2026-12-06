@@ -1,0 +1,11 @@
+{
+  "name": "Xiaomi Redmi Note 8",
+  "codename": "xiaomi-ginkgo",
+  "arch": "aarch64",
+  "pmos_device": "xiaomi-ginkgo",
+  "status": "port",
+  "maintainer": "Supertecc",
+  "works": [],
+  "missing": ["display", "touch", "wifi", "gpu", "audio", "modem", "camera", "suspend"],
+  "install": "fastboot"
+}

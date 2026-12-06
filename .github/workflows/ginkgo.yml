@@ -1,0 +1,137 @@
+name: Build Cheip OS (xiaomi-ginkgo)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ui:
+        description: "UI to build into the image"
+        required: true
+        default: "cheip"
+        type: choice
+        options:
+          - cheip
+          - console
+
+permissions:
+  contents: read
+
+jobs:
+  shell-aarch64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Alpine edge aarch64 sysroot
+        run: |
+          sed -i 's/\r$//' scripts/cross-sysroot-aarch64.sh scripts/cross-shell-aarch64.sh
+          sh scripts/cross-sysroot-aarch64.sh "$PWD/sysroot"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: shell
+          shared-key: aarch64-device
+      - name: Build cheip-shell (aarch64)
+        run: sh scripts/cross-shell-aarch64.sh sysroot cheip-shell-aarch64 strip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shell-aarch64
+          path: cheip-shell-aarch64
+
+  build-ginkgo:
+    needs: [shell-aarch64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: shell-aarch64
+          path: prebuilt/
+
+      - name: Prepare local version commit for git archive
+        run: |
+          VER="v$(tr -d ' \n\r' < RELEASE)"
+          VER="${VER#v}"
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          sed -i "0,/^version = .*/s//version = \"$VER\"/" shell/Cargo.toml
+          sed -i "s/^pkgver=.*/pkgver=$VER/" packaging/cheip-shell/APKBUILD packaging/postmarketos-ui-cheip/APKBUILD
+          chmod 755 prebuilt/cheip-shell-aarch64
+          git add -f prebuilt/cheip-shell-aarch64
+          git -c user.name=ci -c user.email=ci@cheipstudio.org commit -qam "ginkgo test build $VER"
+
+      - name: Install pmbootstrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq git openssl python3 kpartx
+          git clone --depth 1 https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git "$HOME/pmbootstrap"
+          mkdir -p "$HOME/.local/bin"
+          ln -s "$HOME/pmbootstrap/pmbootstrap.py" "$HOME/.local/bin/pmbootstrap"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          sudo modprobe loop || true
+
+      - name: Overlay xiaomi-ginkgo pmaports and init pmbootstrap
+        run: |
+          yes "" | pmbootstrap init || true
+          WORK="$(pmbootstrap config work)"
+          APORTS="$(pmbootstrap config aports)"
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          echo "APORTS=$APORTS" >> "$GITHUB_ENV"
+          cp -r devices/xiaomi-ginkgo/pmaports/* "$APORTS/device/testing/"
+          find "$APORTS/device/testing/device-xiaomi-ginkgo" "$APORTS/device/testing/linux-xiaomi-ginkgo" -type f -exec sed -i 's/\r$//' {} +
+          pmbootstrap config device xiaomi-ginkgo
+          pmbootstrap config user cheip
+          pmbootstrap config hostname cheip-ginkgo
+          pmbootstrap config ui "${{ github.event.inputs.ui || 'cheip' }}"
+
+      - name: Signing key for test build
+        run: |
+          mkdir -p "$WORK/config_abuild" "$WORK/config_apk_keys"
+          openssl genrsa -out /tmp/tmp.rsa 2048
+          openssl rsa -in /tmp/tmp.rsa -pubout -out /tmp/tmp.rsa.pub
+          cp /tmp/tmp.rsa "$WORK/config_abuild/cheip-os.rsa"
+          cp /tmp/tmp.rsa.pub "$WORK/config_abuild/cheip-os.rsa.pub"
+          cp /tmp/tmp.rsa.pub "$WORK/config_apk_keys/cheip-os.rsa.pub"
+          cp /tmp/tmp.rsa.pub keys/cheip-os.rsa.pub
+          echo 'PACKAGER_PRIVKEY="/home/pmos/.abuild/cheip-os.rsa"' > "$WORK/config_abuild/abuild.conf"
+          chmod 600 "$WORK/config_abuild/cheip-os.rsa"
+          sudo chown -R 12345:12345 "$WORK/config_abuild"
+
+      - name: Add Cheip packages to pmaports
+        run: |
+          mkdir -p "$APORTS/cheip"
+          cp -r packaging/cheip-shell packaging/postmarketos-ui-cheip "$APORTS/cheip/"
+          git archive --format=tar.gz --prefix="cheip-os-$VER/" -o "$APORTS/cheip/cheip-shell/cheip-os-$VER.tar.gz" HEAD
+          cp keys/cheip-os.rsa.pub "$APORTS/cheip/postmarketos-ui-cheip/"
+          pmbootstrap checksum linux-xiaomi-ginkgo device-xiaomi-ginkgo cheip-shell postmarketos-ui-cheip
+
+      - name: Build kernel, device, and Cheip UI packages (aarch64)
+        run: |
+          pmbootstrap build --arch aarch64 linux-xiaomi-ginkgo device-xiaomi-ginkgo cheip-shell postmarketos-ui-cheip || {
+            tail -n 150 "$WORK/log.txt"
+            exit 1
+          }
+
+      - name: Build flashable image
+        run: |
+          pmbootstrap -y install --zap --no-fde --password 147147
+          mkdir -p out export_dist
+          pmbootstrap export out
+          for f in out/*; do
+            [ -e "$f" ] && cp -L "$f" "export_dist/$(basename "$f")"
+          done
+          ls -lh export_dist/
+
+      - name: Save logs on failure
+        if: failure()
+        run: tail -n 300 "$WORK/log.txt" > pmbootstrap-log.txt || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xiaomi-ginkgo-images
+          path: |
+            export_dist/
+            pmbootstrap-log.txt
+          if-no-files-found: warn
